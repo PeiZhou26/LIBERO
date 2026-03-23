@@ -48,8 +48,9 @@ class Libero_Study_Tabletop_Manipulation(BDDLBaseDomain):
 
             for fixture_instance in self.parsed_problem["fixtures"][fixture_category]:
                 self.fixtures_dict[fixture_instance] = get_object_fn(fixture_category)(
-                    name=fixture_instance,
-                    joints=None,
+                    **self._get_entity_constructor_kwargs(
+                        fixture_category, fixture_instance, is_fixture=True
+                    )
                 )
 
     def _load_objects_in_arena(self, mujoco_arena):
@@ -57,7 +58,7 @@ class Libero_Study_Tabletop_Manipulation(BDDLBaseDomain):
         for category_name in objects_dict.keys():
             for object_name in objects_dict[category_name]:
                 self.objects_dict[object_name] = get_object_fn(category_name)(
-                    name=object_name
+                    **self._get_entity_constructor_kwargs(category_name, object_name)
                 )
 
     def _load_sites_in_arena(self, mujoco_arena):

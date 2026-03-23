@@ -19,6 +19,11 @@ from libero.libero.envs.object_states import *
 from libero.libero.envs.objects import *
 from libero.libero.envs.regions import *
 from libero.libero.envs.arenas import *
+from libero.libero.envs.visual_perturbation import (
+    get_visual_variant_obj_name,
+    normalize_visual_perturbation_config,
+    resolve_visual_perturbation_targets,
+)
 
 
 DIR_PATH = os.path.dirname(os.path.realpath(__file__))
@@ -75,6 +80,7 @@ class BDDLBaseDomain(SingleArmEnv):
         arena_type="table",
         scene_xml="scenes/libero_base_style.xml",
         scene_properties={},
+        visual_perturbation=None,
         **kwargs,
     ):
         t0 = time.time()
@@ -125,6 +131,12 @@ class BDDLBaseDomain(SingleArmEnv):
         self.parsed_problem = BDDLUtils.robosuite_parse_problem(self.bddl_file_name)
 
         self.obj_of_interest = self.parsed_problem["obj_of_interest"]
+        self.visual_perturbation_config = normalize_visual_perturbation_config(
+            visual_perturbation
+        )
+        self.visual_perturbation_targets = resolve_visual_perturbation_targets(
+            self.parsed_problem, self.visual_perturbation_config
+        )
 
         self._assert_problem_name()
 
@@ -252,6 +264,22 @@ class BDDLBaseDomain(SingleArmEnv):
 
     def _load_distracting_objects(self, mujoco_arena):
         raise NotImplementedError
+
+    def _get_entity_constructor_kwargs(
+        self, category_name, instance_name, is_fixture=False
+    ):
+        kwargs = {"name": instance_name}
+        if is_fixture:
+            kwargs["joints"] = None
+
+        if instance_name in self.visual_perturbation_targets["target_names"]:
+            variant_obj_name = get_visual_variant_obj_name(
+                category_name, self.visual_perturbation_config
+            )
+            if variant_obj_name is not None:
+                kwargs["obj_name"] = variant_obj_name
+
+        return kwargs
 
     def _load_custom_material(self):
         """
