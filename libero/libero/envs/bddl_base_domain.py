@@ -19,6 +19,10 @@ from libero.libero.envs.object_states import *
 from libero.libero.envs.objects import *
 from libero.libero.envs.regions import *
 from libero.libero.envs.arenas import *
+from libero.libero.envs.position_perturbation import (
+    normalize_position_perturbation_config,
+    resolve_position_perturbation_targets,
+)
 from libero.libero.envs.visual_perturbation import (
     get_visual_variant_obj_name,
     normalize_visual_perturbation_config,
@@ -81,6 +85,7 @@ class BDDLBaseDomain(SingleArmEnv):
         scene_xml="scenes/libero_base_style.xml",
         scene_properties={},
         visual_perturbation=None,
+        position_perturbation=None,
         **kwargs,
     ):
         t0 = time.time()
@@ -137,6 +142,20 @@ class BDDLBaseDomain(SingleArmEnv):
         self.visual_perturbation_targets = resolve_visual_perturbation_targets(
             self.parsed_problem, self.visual_perturbation_config
         )
+        self.position_perturbation_config = normalize_position_perturbation_config(
+            position_perturbation
+        )
+        self.position_perturbation_targets = resolve_position_perturbation_targets(
+            self.parsed_problem, self.position_perturbation_config
+        )
+        self.last_position_perturbation_info = {
+            "config_enabled": self.position_perturbation_config["enabled"],
+            "supported": self.position_perturbation_targets["supported"],
+            "applied": False,
+            "fallback_to_original": False,
+            "reason": self.position_perturbation_targets["reason"],
+            "target_name": self.position_perturbation_targets["primary_target_name"],
+        }
 
         self._assert_problem_name()
 
@@ -199,6 +218,295 @@ class BDDLBaseDomain(SingleArmEnv):
             reward *= self.reward_scale / 1.0
 
         return reward
+
+    def _build_position_perturbation_info(self, **overrides):
+        info = {
+            "config_enabled": self.position_perturbation_config["enabled"],
+            "supported": self.position_perturbation_targets["supported"],
+            "applied": False,
+            "fallback_to_original": False,
+            "reason": self.position_perturbation_targets["reason"],
+            "target_name": self.position_perturbation_targets["primary_target_name"],
+            "target_names": list(self.position_perturbation_targets["target_names"]),
+            "strength_mode": self.position_perturbation_config["strength_mode"],
+            "strength": self.position_perturbation_config["strength"],
+            "max_attempts": self.position_perturbation_config["max_attempts"],
+            "attempt_count": 0,
+        }
+        info.update(overrides)
+        return info
+
+    def _get_joint_qpos_slice(self, joint_name):
+        qpos_addr = self.sim.model.get_joint_qpos_addr(joint_name)
+        if isinstance(qpos_addr, tuple):
+            return slice(qpos_addr[0], qpos_addr[1])
+        return slice(qpos_addr, qpos_addr + 1)
+
+    def _get_joint_qvel_slice(self, joint_name):
+        if not hasattr(self.sim.model, "get_joint_qvel_addr"):
+            return None
+        qvel_addr = self.sim.model.get_joint_qvel_addr(joint_name)
+        if isinstance(qvel_addr, tuple):
+            return slice(qvel_addr[0], qvel_addr[1])
+        return slice(qvel_addr, qvel_addr + 1)
+
+    def _get_joint_qpos_array(self, joint_name):
+        qpos_slice = self._get_joint_qpos_slice(joint_name)
+        return np.array(self.sim.data.qpos[qpos_slice], dtype=np.float64)
+
+    def _zero_joint_qvel(self, joint_name):
+        qvel_slice = self._get_joint_qvel_slice(joint_name)
+        if qvel_slice is not None:
+            self.sim.data.qvel[qvel_slice] = 0.0
+
+    def _get_horizontal_radius(self, entity):
+        horizontal_radius = getattr(entity, "horizontal_radius", None)
+        if horizontal_radius is None:
+            return None
+        return float(horizontal_radius)
+
+    def _get_offset_last(self, entity, attr_name):
+        offset = getattr(entity, attr_name, None)
+        if offset is None:
+            return None
+        offset = np.asarray(offset, dtype=np.float64)
+        if offset.size == 0:
+            return None
+        return float(offset[-1])
+
+    def _get_entity_pose(self, object_name, entity):
+        if hasattr(entity, "joints") and entity.joints:
+            qpos = self._get_joint_qpos_array(entity.joints[-1])
+            if qpos.shape[0] >= 7:
+                return np.array(qpos[:3]), np.array(qpos[3:7])
+
+        body_id = self.obj_body_id[object_name]
+        pos = np.array(self.sim.data.body_xpos[body_id], dtype=np.float64)
+        quat = np.array(self.sim.data.body_xquat[body_id], dtype=np.float64)
+        return pos, quat
+
+    def _get_current_scene_placements(self, exclude_object_names=None):
+        exclude_object_names = set(exclude_object_names or [])
+        placements = {}
+
+        for object_name, entity in self.objects_dict.items():
+            if object_name in exclude_object_names:
+                continue
+            pos, quat = self._get_entity_pose(object_name, entity)
+            placements[object_name] = (pos, quat, entity)
+
+        for fixture_name, entity in self.fixtures_dict.items():
+            if fixture_name in exclude_object_names:
+                continue
+            pos, quat = self._get_entity_pose(fixture_name, entity)
+            placements[fixture_name] = (pos, quat, entity)
+
+        return placements
+
+    def _select_position_perturbation_rect(self, region_name, current_rel_xy):
+        rect_ranges = self.parsed_problem["regions"][region_name]["ranges"]
+        if len(rect_ranges) == 1:
+            return rect_ranges[0]
+
+        for rect_range in rect_ranges:
+            if (
+                rect_range[0] <= current_rel_xy[0] <= rect_range[2]
+                and rect_range[1] <= current_rel_xy[1] <= rect_range[3]
+            ):
+                return rect_range
+
+        return min(
+            rect_ranges,
+            key=lambda rect_range: np.linalg.norm(
+                current_rel_xy
+                - np.array(
+                    [
+                        (rect_range[0] + rect_range[2]) / 2.0,
+                        (rect_range[1] + rect_range[3]) / 2.0,
+                    ]
+                )
+            ),
+        )
+
+    def _compute_position_perturbation_box(self, current_rel_xy, rect_range, strength):
+        region_center = np.array(
+            [
+                (rect_range[0] + rect_range[2]) / 2.0,
+                (rect_range[1] + rect_range[3]) / 2.0,
+            ],
+            dtype=np.float64,
+        )
+        region_half_extent = np.array(
+            [
+                (rect_range[2] - rect_range[0]) / 2.0,
+                (rect_range[3] - rect_range[1]) / 2.0,
+            ],
+            dtype=np.float64,
+        )
+
+        if strength <= 1.0:
+            box_center = (1.0 - strength) * current_rel_xy + strength * region_center
+            box_half_extent = strength * region_half_extent
+        else:
+            box_center = region_center
+            box_half_extent = strength * region_half_extent
+
+        box_min = box_center - box_half_extent
+        box_max = box_center + box_half_extent
+        return box_min, box_max
+
+    def _is_position_perturbation_valid(
+        self, candidate_xy, candidate_z, target_object, placed_objects
+    ):
+        horizontal_radius = self._get_horizontal_radius(target_object)
+        bottom_offset_z = self._get_offset_last(target_object, "bottom_offset")
+        if horizontal_radius is None or bottom_offset_z is None:
+            return False
+
+        for (x, y, z), _, other_obj in placed_objects.values():
+            other_horizontal_radius = self._get_horizontal_radius(other_obj)
+            other_top_offset_z = self._get_offset_last(other_obj, "top_offset")
+            if other_horizontal_radius is None or other_top_offset_z is None:
+                continue
+            if (
+                np.linalg.norm(candidate_xy - np.array([x, y]))
+                <= other_horizontal_radius + horizontal_radius
+            ) and (
+                candidate_z - z <= other_top_offset_z - bottom_offset_z
+            ):
+                return False
+
+        return True
+
+    def _sample_position_perturbation_pose(self, object_name, current_pos):
+        target_object = self.objects_dict[object_name]
+        target_horizontal_radius = self._get_horizontal_radius(target_object)
+        if target_horizontal_radius is None:
+            return current_pos, 0, True, "target_missing_horizontal_radius"
+        region_name = self.position_perturbation_targets["init_region_by_object"].get(
+            object_name
+        )
+        if region_name is None or region_name not in self.parsed_problem["regions"]:
+            return current_pos, 0, True, "missing_workspace_init_region"
+
+        current_rel_xy = current_pos[:2] - np.array(
+            self.workspace_offset[:2], dtype=np.float64
+        )
+        rect_range = self._select_position_perturbation_rect(region_name, current_rel_xy)
+        box_min, box_max = self._compute_position_perturbation_box(
+            current_rel_xy,
+            rect_range,
+            self.position_perturbation_config["strength"],
+        )
+
+        sampled_min = np.array(
+            [
+                box_min[0] + target_horizontal_radius,
+                box_min[1] + target_horizontal_radius,
+            ],
+            dtype=np.float64,
+        )
+        sampled_max = np.array(
+            [
+                box_max[0] - target_horizontal_radius,
+                box_max[1] - target_horizontal_radius,
+            ],
+            dtype=np.float64,
+        )
+        if np.any(sampled_min > sampled_max):
+            return current_pos, 0, True, "degenerate_sampling_box"
+
+        placed_objects = self._get_current_scene_placements(
+            exclude_object_names={object_name}
+        )
+        for attempt in range(1, self.position_perturbation_config["max_attempts"] + 1):
+            sampled_rel_xy = np.array(
+                [
+                    np.random.uniform(sampled_min[0], sampled_max[0]),
+                    np.random.uniform(sampled_min[1], sampled_max[1]),
+                ],
+                dtype=np.float64,
+            )
+            sampled_xy = sampled_rel_xy + np.array(
+                self.workspace_offset[:2], dtype=np.float64
+            )
+            if self._is_position_perturbation_valid(
+                sampled_xy, current_pos[2], target_object, placed_objects
+            ):
+                return (
+                    np.array([sampled_xy[0], sampled_xy[1], current_pos[2]]),
+                    attempt,
+                    False,
+                    "applied",
+                )
+
+        return (
+            current_pos,
+            self.position_perturbation_config["max_attempts"],
+            True,
+            "max_attempts_exceeded",
+        )
+
+    def apply_position_perturbation_after_init_state(self):
+        info = self._build_position_perturbation_info()
+        if not self.position_perturbation_config["enabled"]:
+            self.last_position_perturbation_info = info
+            return info
+
+        target_name = self.position_perturbation_targets["primary_target_name"]
+        if target_name is None:
+            self.last_position_perturbation_info = info
+            return info
+
+        target_object = self.objects_dict.get(target_name)
+        if target_object is None or not getattr(target_object, "joints", None):
+            info["reason"] = "target_missing_free_joint"
+            self.last_position_perturbation_info = info
+            return info
+
+        joint_name = target_object.joints[-1]
+        joint_qpos = self._get_joint_qpos_array(joint_name)
+        if joint_qpos.shape[0] < 7:
+            info["reason"] = "target_qpos_not_free_joint"
+            self.last_position_perturbation_info = info
+            return info
+
+        current_pos = np.array(joint_qpos[:3], dtype=np.float64)
+        current_quat = np.array(joint_qpos[3:7], dtype=np.float64)
+        info["position_before"] = current_pos.tolist()
+        info["quat_before"] = current_quat.tolist()
+
+        if self.position_perturbation_config["strength"] <= 0.0:
+            info["reason"] = "strength_zero"
+            info["position_after"] = current_pos.tolist()
+            self.last_position_perturbation_info = info
+            return info
+
+        new_pos, attempt_count, fallback_to_original, reason = (
+            self._sample_position_perturbation_pose(target_name, current_pos)
+        )
+        info["attempt_count"] = attempt_count
+        info["fallback_to_original"] = fallback_to_original
+        info["reason"] = reason
+
+        if fallback_to_original and not self.position_perturbation_config[
+            "fallback_on_failure"
+        ]:
+            raise RuntimeError(
+                "Position perturbation failed and fallback_on_failure is disabled."
+            )
+
+        if not np.allclose(new_pos, current_pos):
+            updated_qpos = np.concatenate([new_pos, current_quat], axis=0)
+            self.sim.data.set_joint_qpos(joint_name, updated_qpos)
+            self._zero_joint_qvel(joint_name)
+            self.sim.forward()
+            info["applied"] = True
+
+        info["position_after"] = np.array(new_pos, dtype=np.float64).tolist()
+        info["quat_after"] = current_quat.tolist()
+        self.last_position_perturbation_info = info
+        return info
 
     def _assert_problem_name(self):
         """Implement this to make sure the loaded bddl file has the correct problem name specification."""

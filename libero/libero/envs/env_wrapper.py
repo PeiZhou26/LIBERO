@@ -53,6 +53,14 @@ class ControlEnv:
         self.problem_name = problem_info["problem_name"]
         self.domain_name = problem_info["domain_name"]
         self.language_instruction = problem_info["language_instruction"]
+        self.last_position_perturbation_info = {
+            "config_enabled": False,
+            "supported": False,
+            "applied": False,
+            "fallback_to_original": False,
+            "reason": "not_initialized",
+            "target_name": None,
+        }
         self.env = TASK_MAPPING[self.problem_name](
             bddl_file_name,
             robots=robots,
@@ -138,6 +146,19 @@ class ControlEnv:
 
     def regenerate_obs_from_state(self, mujoco_state):
         self.set_state(mujoco_state)
+        if hasattr(self.env, "apply_position_perturbation_after_init_state"):
+            self.last_position_perturbation_info = (
+                self.env.apply_position_perturbation_after_init_state()
+            )
+        else:
+            self.last_position_perturbation_info = {
+                "config_enabled": False,
+                "supported": False,
+                "applied": False,
+                "fallback_to_original": False,
+                "reason": "position_perturbation_unavailable",
+                "target_name": None,
+            }
         self.env.sim.forward()
         self.check_success()
         self._post_process()
